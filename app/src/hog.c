@@ -883,7 +883,13 @@ static void hog_host_disconnected(struct bt_conn *conn, uint8_t reason) {
         k_spin_unlock(&mouse_coalesce_lock, key);
     }
 #endif
-    zmk_endpoint_clear_reports();
+    /* ...and the global HID state only while BLE is the selected endpoint.
+     * With USB selected the BLE host holds nothing (leaving BLE sent it empty
+     * reports), and clearing here would release a drag, click or modifier
+     * held over USB instead. */
+    if (zmk_endpoint_get_selected().transport == ZMK_TRANSPORT_BLE) {
+        zmk_endpoint_clear_reports();
+    }
 }
 
 BT_CONN_CB_DEFINE(hog_conn_callbacks) = {

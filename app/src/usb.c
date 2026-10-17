@@ -78,6 +78,13 @@ void usb_status_cb(enum usb_dc_status_code status, const uint8_t *params) {
         return;
     }
 
+    /* SET_INTERFACE and SET/CLEAR_FEATURE(ENDPOINT_HALT) are requests to a device that stays
+     * configured, and the HID class keeps working through them. Taken as the device state, one
+     * would mark HID not ready and move every report off USB until the next SET_CONFIGURATION. */
+    if (status == USB_DC_INTERFACE || status == USB_DC_SET_HALT || status == USB_DC_CLEAR_HALT) {
+        return;
+    }
+
 #if IS_ENABLED(CONFIG_ZMK_USB_BOOT)
     if (status == USB_DC_RESET) {
         zmk_usb_hid_set_protocol(HID_PROTOCOL_REPORT);
@@ -85,7 +92,11 @@ void usb_status_cb(enum usb_dc_status_code status, const uint8_t *params) {
 #endif
     usb_status = status;
     if (zmk_usb_get_conn_state() == ZMK_USB_CONN_HID) {
-        is_configured |= usb_status == USB_DC_CONFIGURED;
+        if (status == USB_DC_CONFIGURED) {
+            /* SET_CONFIGURATION(0) unconfigures the device yet is reported as CONFIGURED,
+             * with the configuration value, 0, in params. */
+            is_configured = params == NULL || *params != 0;
+        }
     } else {
         is_configured = false;
     }
