@@ -193,15 +193,21 @@ static int zmk_usb_hid_send_report(const uint8_t *report, size_t len) {
     case USB_DC_DISCONNECTED:
     case USB_DC_UNKNOWN:
         return -ENODEV;
-    default:
-        k_sem_take(&hid_sem, K_MSEC(30));
+    default: {
+        /* hid_sem is held from a successful write until in_ready_cb (the host polled the
+         * report out). A timed-out take still writes, because a transfer aborted by a bus
+         * reset, detach or USBD reinit never reaches in_ready_cb, and only a write that then
+         * succeeds re-arms the semaphore. A still-busy endpoint fails that write; giving back
+         * the semaphore its transfer holds would let every later writer collide with it. */
+        bool taken = k_sem_take(&hid_sem, K_MSEC(30)) == 0;
         int err = hid_int_ep_write(hid_dev, report, len, NULL);
 
-        if (err) {
+        if (err && taken) {
             k_sem_give(&hid_sem);
         }
 
         return err;
+    }
     }
 }
 
