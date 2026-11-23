@@ -32,6 +32,8 @@ static K_SEM_DEFINE(hid_sem, 1, 1);
 
 static void in_ready_cb(const struct device *dev) { k_sem_give(&hid_sem); }
 
+void zmk_usb_hid_endpoint_reset(void) { k_sem_give(&hid_sem); }
+
 #define HID_GET_REPORT_TYPE_MASK 0xff00
 #define HID_GET_REPORT_ID_MASK 0x00ff
 
@@ -194,19 +196,32 @@ static int zmk_usb_hid_send_report(const uint8_t *report, size_t len) {
     case USB_DC_UNKNOWN:
         return -ENODEV;
     default: {
-        /* hid_sem is held from a successful write until in_ready_cb (the host polled the
-         * report out). A timed-out take still writes, because a transfer aborted by a bus
-         * reset, detach or USBD reinit never reaches in_ready_cb, and only a write that then
-         * succeeds re-arms the semaphore. A still-busy endpoint fails that write; giving back
-         * the semaphore its transfer holds would let every later writer collide with it. */
-        bool taken = k_sem_take(&hid_sem, K_MSEC(30)) == 0;
-        int err = hid_int_ep_write(hid_dev, report, len, NULL);
+        /* hid_sem is a hint that the IN endpoint is free; the controller driver's own
+         * busy flag is the truth, and the driver refuses a write (-EAGAIN) while a
+         * transfer is pending. in_ready_cb gives a token when the host has collected a
+         * report, and zmk_usb_hid_endpoint_reset() gives one on the bus events that
+         * abort a transfer without a completion. A token can be stale: the driver clears
+         * its busy flag in the interrupt but runs in_ready_cb later from its work queue,
+         * so a completion can arrive after the next report was already accepted. A write
+         * that took a token and is refused therefore keeps waiting for the next token
+         * instead of failing, and the report is refused only once the whole bounded wait
+         * has passed. The wait is bounded because a completion can also be lost (the
+         * driver's reinit after an event-queue overflow aborts the transfer silently);
+         * after it, the write is tried once more. */
+        k_timepoint_t end = sys_timepoint_calc(K_MSEC(30));
 
-        if (err && taken) {
-            k_sem_give(&hid_sem);
+        for (;;) {
+            bool taken = k_sem_take(&hid_sem, sys_timepoint_timeout(end)) == 0;
+            int err = hid_int_ep_write(hid_dev, report, len, NULL);
+
+            if (err == -EAGAIN && taken) {
+                continue; /* stale token: the endpoint is still busy */
+            }
+            if (err != 0 && taken) {
+                k_sem_give(&hid_sem); /* no transfer started: the endpoint stays free */
+            }
+            return err;
         }
-
-        return err;
     }
     }
 }
